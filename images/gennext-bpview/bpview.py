@@ -64,7 +64,7 @@ left/right_gene_locus. The counts are unique (non-duplicate) fragments; the *_wi
 counts include PCR duplicates, which is closer to what FusionInspector reported.
 
 Events are projected in --threads worker processes (0.5.0; default: the CPUs the container may use). The
-count never exceeds one worker per 5 GiB of the memory budget (--max-memory, default the container's memory
+count never exceeds one worker per 3 GiB of the memory budget (--max-memory, default the container's memory
 limit): a worker on a highly expressed partner needs that much.
 Each event is projected on its own, so the outputs don't depend on the number of workers: every
 output file is byte-identical whatever --threads is (the BAM's @PG command line aside). Records of
@@ -76,6 +76,8 @@ import collections
 import concurrent.futures
 import gzip
 import hashlib
+import heapq
+import itertools
 import json
 import math
 import multiprocessing
@@ -561,45 +563,176 @@ def classify_mate(rl, segs, junction, min_anchor):
     return chosen, cig, s_out, q_out, tag
 
 
+def classify_fragment(recs, segs, junction, min_anchor):
+    """One fragment's records -> ({is_read1: [chosen, cigar, seq, qual, class]}, mates skipped for a length
+    mismatch). Mates on opposite segments that are both other/chimeric_other become spanning."""
+    mates = {True: [r for r in recs if r.is_read1 or not r.is_paired], False: [r for r in recs if r.is_read2]}
+    final, skipped = {}, 0
+    for is_r1, rl in mates.items():
+        if not rl:
+            continue
+        res = classify_mate(rl, segs, junction, min_anchor)
+        if res == "len_mismatch":
+            skipped += 1
+        elif res:
+            final[is_r1] = list(res)
+    tags = {v[4] for v in final.values()}
+    if len(final) == 2 and "junction" not in tags:
+        sides = {0 if v[0]["cstart"] < junction else 1 for v in final.values()}
+        if sides == {0, 1} and all(v[4] in ("other", "chimeric_other") for v in final.values()):
+            for v in final.values():
+                v[4] = "spanning"
+    return final, skipped
+
+
+def fast_class(recs, segs, junction):
+    """The class classify_fragment gives this fragment, computed without projecting it, or None when the
+    fragment needs the full classification (0.5.0 fast path). It applies when each mate is a single record
+    (read 1 / read 2, or an unpaired read), not supplementary, without SA tag or hard clip, with its whole
+    sequence in its CIGAR, overlapping one segment only (the same one for both mates) with an aligned block
+    inside it. Such a mate can't be junction, spanning or chimeric_other: it is wt5/wt3 when it runs past its
+    segment (its alignment is clipped there) and the projected aligned part ends within 3 bp of the junction,
+    otherwise other; the fragment takes its mates' best class. Most reads of a highly expressed partner are
+    like this (MSMB: ~600k fragments per event, inside its segment or running across the breakpoint)."""
+    if len(recs) == 2:
+        a, b = recs
+        if not (a.is_paired and b.is_paired and a.is_read1 != a.is_read2 and b.is_read1 != b.is_read2
+                and a.is_read1 != b.is_read1):
+            return None
+    elif len(recs) == 1:
+        a = recs[0]
+        if (a.is_read1 == a.is_read2) if a.is_paired else a.is_read2:
+            return None
+    else:
+        return None
+    side, best = None, "other"
+    for r in recs:
+        if r.is_supplementary or r.has_tag("SA"):
+            return None
+        start, end = r.reference_start + 1, r.reference_end
+        if end is None:
+            return None
+        chrom, i = r.reference_name, None
+        for k, s in enumerate(segs):
+            if s.chrom == chrom and s.start <= end and start <= s.end:
+                if i is not None:
+                    return None  # reaches both segments
+                i = k
+        if i is None or (side is not None and side != i):
+            return None
+        side = i
+        seg = segs[i]
+        # the aligned (M/=/X) pieces inside the segment: project() keeps the first through the last of them
+        q, pos, first, last = 0, start, None, None
+        for op, ln in r.cigartuples:
+            if op == 5:
+                return None
+            if op in QRY_CONSUME:
+                q += ln
+            if op in REF_CONSUME:
+                if op in (0, 7, 8):
+                    lo = pos if pos > seg.start else seg.start
+                    hi = pos + ln - 1
+                    if hi > seg.end:
+                        hi = seg.end
+                    if lo <= hi:
+                        if first is None:
+                            first = lo
+                        last = hi
+                pos += ln
+        if first is None or not r.query_length or q != r.query_length:
+            return None
+        if start < seg.start or end > seg.end:  # runs past the segment: clipped at its edge
+            cstart = seg.to_contig(last if seg.rc else first)
+            cend = cstart + last - first + 1
+            if min(abs(cstart - junction), abs(cend - junction)) <= 3:
+                tag = "wt5" if i == 0 else "wt3"
+                if SORT_ORDER[tag] < SORT_ORDER[best]:
+                    best = tag
+    return best
+
+
+# BPVIEW_CHECK_FAST_PATH=1: classify every fast-path fragment in full as well and fail on any difference
+# (tests and release checks on real samples).
+FAST_PATH_CHECK = os.environ.get("BPVIEW_CHECK_FAST_PATH") == "1"
+# BPVIEW_FAST_PATH=0: classify every fragment in full (the outputs are the same; for tests and comparisons).
+FAST_PATH = os.environ.get("BPVIEW_FAST_PATH", "1") != "0"
+
+
+def _check_fast(qn, recs, cls, dup, segs, junction, min_anchor):
+    final, skipped = classify_fragment(recs, segs, junction, min_anchor)
+    fcls = min((v[4] for v in final.values()), key=lambda t: SORT_ORDER[t]) if final else None
+    fdup = any(v[0]["src"].is_duplicate for v in final.values())
+    if fcls != cls or skipped or fdup != dup or len(final) != len(recs):
+        raise AssertionError(f"fast path misjudged {qn}: {cls} vs {fcls}, skipped {skipped}, dup {dup} vs {fdup}")
+
+
+class _Desc:
+    """Reverses the order of a key, for a max-heap with heapq."""
+    __slots__ = ("k",)
+
+    def __init__(self, k):
+        self.k = k
+
+    def __lt__(self, other):
+        return self.k > other.k
+
+
 def project_event(bam, ev, segs, tid, opts, header):
     """Project all reads overlapping the event's segments. Returns (records, counts)."""
     junction = segs[0].off + segs[0].len  # contig 0-based index of the first 3' base
     by_q = collections.defaultdict(list)
     for s, bp in zip(segs, (ev["pos1"], ev["pos2"])):
         for r in bam.fetch(s.chrom, s.start - 1, s.end):
-            if r.is_unmapped or r.is_secondary:
+            flag = r.flag
+            if flag & 0x104:  # unmapped or secondary
                 continue
             # duplicates only matter for junction/chimeric evidence near the breakpoint
-            if r.is_duplicate and not (r.reference_start - opts.dup_window <= bp <= r.reference_end + opts.dup_window):
+            if flag & 0x400 and not (r.reference_start - opts.dup_window <= bp <= r.reference_end + opts.dup_window):
                 continue
             by_q[r.query_name].append(r)
 
+    cited = {c: ev.get("cited_" + c) or set() for c in CALLERS}
+    cited_any = set().union(*cited.values())
+    md5 = {}
     frags = {}
+    # Fragments whose class fast_class can tell skip the full classification: only their class, duplicate flag
+    # and md5 rank matter, unless they are among the max_context drawn of their class, and those are classified
+    # when drawn. Their records are kept only for the max_context lowest-ranked candidates of each class (a
+    # max-heap on the md5 key per class), so memory doesn't grow with the reads of a highly expressed partner.
+    fast = {}  # qn -> [class, dup, records or None]
+    heaps = collections.defaultdict(list)
+    bound = opts.max_context if opts.max_context else None
     skipped = 0
-    for qn, recs in by_q.items():
-        uniq = {}
-        for r in recs:
-            uniq[(r.is_read1, r.is_supplementary, r.reference_name, r.reference_start, r.cigarstring)] = r
-        recs = list(uniq.values())
-        mates = {True: [r for r in recs if r.is_read1 or not r.is_paired], False: [r for r in recs if r.is_read2]}
-        final = {}
-        for is_r1, rl in mates.items():
-            if not rl:
-                continue
-            res = classify_mate(rl, segs, junction, opts.min_anchor)
-            if res == "len_mismatch":
-                skipped += 1
-            elif res:
-                final[is_r1] = list(res)
-        if not final:
+    while by_q:
+        qn, recs = by_q.popitem()  # popped, so the records of fragments not drawn are freed as we go
+        if len(recs) > 1 and not (len(recs) == 2 and recs[0].is_read1 != recs[1].is_read1):
+            uniq = {}
+            for r in recs:
+                uniq[(r.is_read1, r.is_supplementary, r.reference_name, r.reference_start, r.cigarstring)] = r
+            recs = list(uniq.values())
+        key = md5[qn] = hashlib.md5(qn.encode()).hexdigest()
+        cls = fast_class(recs, segs, junction) if FAST_PATH and qn not in cited_any else None
+        if cls is not None:
+            dup = recs[0].is_duplicate or (len(recs) == 2 and recs[1].is_duplicate)
+            entry = fast[qn] = [cls, dup, recs]
+            if FAST_PATH_CHECK:
+                _check_fast(qn, recs, cls, dup, segs, junction, opts.min_anchor)
+            if dup and opts.keep_dups != "all":
+                entry[2] = None  # never drawn
+            elif bound is not None:
+                h = heaps[cls]
+                if len(h) < bound:
+                    heapq.heappush(h, (_Desc(key), qn))
+                elif key < h[0][0].k:  # ranks before the class's current last candidate, which drops out
+                    fast[heapq.heapreplace(h, (_Desc(key), qn))[1]][2] = None
+                else:
+                    entry[2] = None
             continue
-        tags = {v[4] for v in final.values()}
-        if len(final) == 2 and "junction" not in tags:
-            sides = {0 if v[0]["cstart"] < junction else 1 for v in final.values()}
-            if sides == {0, 1} and all(v[4] in ("other", "chimeric_other") for v in final.values()):
-                for v in final.values():
-                    v[4] = "spanning"
-        frags[qn] = final
+        final, n_skipped = classify_fragment(recs, segs, junction, opts.min_anchor)
+        skipped += n_skipped
+        if final:
+            frags[qn] = final
 
     # fragment class = best class among its mates
     def frag_class(final):
@@ -613,15 +746,25 @@ def project_event(bam, ev, segs, tid, opts, header):
                 return v[0].get("anchor")
         return None
 
-    cited = {c: ev.get("cited_" + c) or set() for c in CALLERS}
     counts = dict(nondup=collections.Counter(), dup=collections.Counter(), start_sites=set(),
                   callers={c: dict(nondup=collections.Counter(), dup=collections.Counter(), split_5p=0, split_3p=0,
                                    found=set()) for c in CALLERS})
     keep = set()
     shown = collections.Counter()
     callers_of = {}
-    order = sorted(frags, key=lambda q: hashlib.md5(q.encode()).hexdigest())
+    order = sorted(itertools.chain(frags, fast), key=md5.__getitem__)
     for qn in order:
+        f = fast.get(qn)
+        if f is not None:  # wt5/wt3/other, cited by no caller: counted, and drawn among the first max_context
+            cls, dup = f[0], f[1]
+            counts["dup" if dup else "nondup"][cls] += 1
+            if not dup or opts.keep_dups == "all":
+                shown[cls] += 1
+                if not opts.max_context or shown[cls] <= opts.max_context:
+                    # among its class's lowest-ranked candidates, so its records were kept
+                    frags[qn] = classify_fragment(f[2], segs, junction, opts.min_anchor)[0]
+                    keep.add(qn)
+            continue
         final = frags[qn]
         cls = frag_class(final)
         dup = any(v[0]["src"].is_duplicate for v in final.values())
@@ -835,10 +978,11 @@ def available_cpus():
     return max(1, n)
 
 
-# Peak memory of one worker. An event's reads are all held while it is classified, so a highly expressed partner
-# costs a lot: MSMB in prostate RNA (~630k fragments per event, in ~200 events of MP286-26/MP289-26) took
-# workers to 5.3 GB.
-WORKER_MEMORY = 5 << 30
+# Peak memory of one worker. An event's reads are held while they are grouped by fragment; with the fast path
+# only the max_context drawn candidates per class keep theirs afterwards. Measured: 2.5 GB for one process on
+# MP286-26's heaviest events (KIT, FGFR1, IGFBP5: up to 1.5M fragments per event), 6.8 GB for four workers
+# and the parent over the whole sample (before the fast path: 5.3 GB per worker on MSMB-heavy events).
+WORKER_MEMORY = 3 << 30
 
 
 def available_memory():
@@ -969,9 +1113,9 @@ def main(argv=None):
     ap.add_argument("--dup-window", type=int, default=500)
     ap.add_argument("--threads", type=int, default=0,
                     help="worker processes projecting events, and samtools sort threads; outputs don't depend on "
-                         "it. Each worker can need up to ~5 GB on highly expressed partners. Default 0: the CPUs "
+                         "it. Each worker can need up to ~2.5 GB on highly expressed partners. Default 0: the CPUs "
                          "available (capped by the container's CPU limit). Either way at most one worker per "
-                         "5 GiB of the memory budget (--max-memory)")
+                         "3 GiB of the memory budget (--max-memory)")
     ap.add_argument("--max-memory", type=float, default=0,
                     help="memory budget in GiB that caps the worker count, also an explicit --threads "
                          "(default 0: the container's memory limit, else the host's available memory)")
