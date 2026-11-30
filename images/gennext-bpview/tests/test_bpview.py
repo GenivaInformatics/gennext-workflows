@@ -2,6 +2,7 @@
 
 Run: python tests/test_bpview.py   (needs pysam; bpview.py one directory up)
 """
+import collections
 import json
 import os
 import random
@@ -220,10 +221,67 @@ def test_single_record_junctions():
         assert ib.get("itd_fwd") not in ("junction", "junction_weak"), ib
 
 
+OUT_FILES = (".fa", ".fa.fai", ".bed", ".bed.gz", ".bed.gz.tbi", ".gtf", ".gtf.gz", ".gtf.gz.tbi", ".events.json")
+
+
+def bam_content(path):
+    """A BAM's header without @PG (the command line names --threads) and its records in file order."""
+    with pysam.AlignmentFile(path) as b:
+        h = b.header.to_dict()
+        h.pop("PG", None)
+        return h, [r.to_string() for r in b]
+
+
+def test_threads_and_hash_seed(seeds=("0", "1", "2", "3", "4", "5")):
+    """0.5.0: outputs don't depend on --threads (worker processes) or on PYTHONHASHSEED: every file is
+    byte-identical and the BAM holds the same records in the same order. junc0 and its PCR copy junc1
+    have identical records (a tie in the coordinate sort), which 0.4.2 wrote in set order."""
+    import filecmp
+    with tempfile.TemporaryDirectory() as d:
+        fa, gtf, bam, arriba, sf = write_inputs(d)
+        # more events over the same reads, each its own contig, so that several workers get work
+        with open(arriba, "a") as fh:
+            for s1, s2 in ((-100, 100), (-300, 50), (-50, 300), (-200, 200), (-400, 400)):
+                fh.write(f"G1\tG2\t+/+\t+/+\tchrA:{BP1 + s1}\tchrB:{BP2 + s2}\t1\t0\t0\tlow\tdownstream\tupstream\t"
+                         ".\tjunc0,junc1\n")
+        outs = []
+        for i, seed in enumerate(seeds):
+            threads = (1, 4, 2, 3, 6, 1)[i % 6]
+            out = os.path.join(d, f"run{i}")
+            subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", bam, "--fasta", fa, "--gtf", gtf,
+                            "--arriba-tsv", arriba, "--starfusion-tsv", sf, "--out-prefix", out,
+                            "--threads", str(threads)],
+                           check=True, env=dict(os.environ, PYTHONHASHSEED=seed))
+            outs.append(out)
+        ref = outs[0]
+        assert json.load(open(ref + ".events.json"))["n_events"] == 6
+        ref_bam = bam_content(ref + ".bam")
+        # the fixture has ties: junc0 and junc1 records on the same contig and position
+        pos = collections.Counter(tuple(r.split("\t")[2:4]) for r in ref_bam[1] if r.startswith(("junc0\t", "junc1\t")))
+        assert sum(1 for n in pos.values() if n >= 2) >= 4, pos
+        for out in outs[1:]:
+            for ext in OUT_FILES:
+                assert filecmp.cmp(ref + ext, out + ext, shallow=False), (out, ext)
+            assert bam_content(out + ".bam") == ref_bam, out
+        # no part files left behind
+        assert not [f for f in os.listdir(d) if f.startswith(".bpview-parts.")], os.listdir(d)
+
+
+def test_threads_flag():
+    import bpview
+    assert 1 <= bpview.available_cpus() <= (os.cpu_count() or 1)
+    r = subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", "x", "--fasta", "x", "--gtf", "x",
+                        "--out-prefix", "x", "--threads", "-1"], capture_output=True, text=True)
+    assert r.returncode == 2 and "--threads" in r.stderr, r.stderr
+
+
 def main():
+    sys.path.insert(0, os.path.join(HERE, ".."))
     test_gene_names()
     test_single_record_junctions()
     test_merge()
+    test_threads_flag()
+    test_threads_and_hash_seed()
     with tempfile.TemporaryDirectory() as d:
         fa, gtf, bam, arriba, sf = write_inputs(d)
         out = os.path.join(d, "out")

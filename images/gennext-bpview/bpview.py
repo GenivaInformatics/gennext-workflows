@@ -62,19 +62,30 @@ under FusionInspector-like names: left/right_local_breakpoint, left/right_breakp
 (chr:pos:strand), junction_read_count, spanning_frag_count, splice_type, annots and
 left/right_gene_locus. The counts are unique (non-duplicate) fragments; the *_with_dups
 counts include PCR duplicates, which is closer to what FusionInspector reported.
+
+Events are projected in --threads worker processes (0.5.0; default: the CPUs the container may use).
+Each event is projected on its own, so the outputs don't depend on the number of workers: every
+output file is byte-identical whatever --threads is (the BAM's @PG command line aside). Records of
+one event are written in the fragments' md5 order, so ties in the coordinate sort no longer depend
+on Python's per-process string hashing either.
 """
 import argparse
 import collections
+import concurrent.futures
 import gzip
 import hashlib
 import json
+import math
+import multiprocessing
 import os
 import re
+import shutil
 import sys
+import tempfile
 
 import pysam
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
 
 REF_CONSUME = {0, 2, 3, 7, 8}
 QRY_CONSUME = {0, 1, 4, 7, 8}
@@ -607,7 +618,8 @@ def project_event(bam, ev, segs, tid, opts, header):
     keep = set()
     shown = collections.Counter()
     callers_of = {}
-    for qn in sorted(frags, key=lambda q: hashlib.md5(q.encode()).hexdigest()):
+    order = sorted(frags, key=lambda q: hashlib.md5(q.encode()).hexdigest())
+    for qn in order:
         final = frags[qn]
         cls = frag_class(final)
         dup = any(v[0]["src"].is_duplicate for v in final.values())
@@ -641,7 +653,7 @@ def project_event(bam, ev, segs, tid, opts, header):
                 keep.add(qn)
 
     out = []
-    for qn in keep:
+    for qn in (q for q in order if q in keep):  # md5 order: a set's order would vary with PYTHONHASHSEED
         final = frags[qn]
         group = frag_class(final)  # one class for the whole fragment, on both mates (XG)
         recs = {}
@@ -795,6 +807,94 @@ def exon_bed(name, segs, ev, genes):
     return [l for _, l in sorted(lines)]
 
 
+# ----------------------------------------------------------------------------- workers
+
+def available_cpus():
+    """CPUs this process may use: its affinity set, capped by the cgroup CPU quota (a container's CPU limit)."""
+    n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    quota = None
+    try:  # cgroup v2: "<quota> <period>", or "max <period>" without a limit
+        with open("/sys/fs/cgroup/cpu.max") as fh:
+            q, p = fh.read().split()[:2]
+        if q != "max":
+            quota = int(q) / int(p)
+    except (OSError, ValueError):
+        try:  # cgroup v1: quota -1 without a limit
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") as fh:
+                q = int(fh.read())
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us") as fh:
+                p = int(fh.read())
+            if q > 0 and p > 0:
+                quota = q / p
+        except (OSError, ValueError):
+            pass
+    if quota:
+        n = min(n, math.ceil(quota))
+    return max(1, n)
+
+
+_W = {}  # the projection job, set before the workers fork (they inherit it rather than unpickle it)
+
+
+def _init_worker():
+    # each worker opens its own handle: one inherited across fork would share its file offset
+    _W["bam"] = pysam.AlignmentFile(_W["opts"].bam)
+
+
+def _project_one(tid):
+    """Worker: project contig `tid`; its records go to an uncompressed part BAM, the rest is returned."""
+    c, header = _W["contigs"][tid], _W["header"]
+    recs, counts, skipped = project_event(_W["bam"], c["ev"], c["segs"], tid, _W["opts"], header)
+    path = os.path.join(_W["parts"], f"{tid}.bam")
+    with pysam.AlignmentFile(path, "wbu", header=header) as ob:
+        for r in recs:
+            ob.write(r)
+    return path, counts, skipped
+
+
+class Projector:
+    """Projects every contig's event, in `threads` worker processes (in this process when threads is 1).
+    Iterating yields (records, counts, skipped) per contig in contig order, as project_event returns them.
+    Events are independent, so the results don't depend on the number of workers. Enter it before
+    opening output files: the workers fork when it starts."""
+
+    def __init__(self, contigs, opts, header, threads, workdir):
+        self.contigs, self.opts, self.header = contigs, opts, header
+        self.threads = max(1, min(threads, len(contigs)))
+        self.workdir, self.parts, self.pool, self.futures = workdir, None, None, []
+
+    def __enter__(self):
+        if self.threads > 1:
+            self.parts = tempfile.mkdtemp(prefix=".bpview-parts.", dir=self.workdir)
+            _W.update(contigs=self.contigs, opts=self.opts, header=self.header, parts=self.parts)
+            # fork: workers share the parent's contigs and options without pickling them
+            self.pool = concurrent.futures.ProcessPoolExecutor(
+                self.threads, mp_context=multiprocessing.get_context("fork"), initializer=_init_worker)
+            self.futures = [self.pool.submit(_project_one, tid) for tid in range(len(self.contigs))]
+        return self
+
+    def __iter__(self):
+        if self.pool is None:
+            bam = pysam.AlignmentFile(self.opts.bam)
+            for tid, c in enumerate(self.contigs):
+                yield project_event(bam, c["ev"], c["segs"], tid, self.opts, self.header)
+            bam.close()
+            return
+        for f in self.futures:
+            path, counts, skipped = f.result()  # a worker's exception (or its death) is raised here
+            with pysam.AlignmentFile(path, "rb", check_sq=False) as part:
+                recs = list(part)
+            os.remove(path)
+            yield recs, counts, skipped
+
+    def __exit__(self, *exc):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            shutil.rmtree(self.parts, ignore_errors=True)
+            _W.clear()
+        return False
+
+
 # ----------------------------------------------------------------------------- main
 
 def main(argv=None):
@@ -817,8 +917,14 @@ def main(argv=None):
                     help="max non-evidence fragments drawn per class per event (0 = all)")
     ap.add_argument("--keep-dups", choices=("none", "evidence", "all"), default="evidence")
     ap.add_argument("--dup-window", type=int, default=500)
+    ap.add_argument("--threads", type=int, default=0,
+                    help="worker processes projecting events, and samtools sort threads (default 0: the CPUs "
+                         "available, capped by the container's CPU limit); outputs don't depend on it")
     ap.add_argument("--version", action="version", version=__version__)
     opts = ap.parse_args(argv)
+    if opts.threads < 0:
+        ap.error("--threads must be 0 (auto) or more")
+    threads = opts.threads or available_cpus()
 
     arriba = load_arriba(opts.arriba_tsv) if opts.arriba_tsv and os.path.getsize(opts.arriba_tsv) else []
     starf = load_starfusion(opts.starfusion_tsv) if opts.starfusion_tsv and os.path.getsize(opts.starfusion_tsv) else []
@@ -850,7 +956,6 @@ def main(argv=None):
 
     genes = read_gtf(opts.gtf)
     fa = pysam.FastaFile(opts.fasta)
-    bam = pysam.AlignmentFile(opts.bam)
     fa_contigs = set(fa.references)
 
     contigs, used = [], set()
@@ -865,6 +970,7 @@ def main(argv=None):
             continue
         used.add(name)
         contigs.append(dict(id=f"E{len(contigs) + 1:03d}", name=name, ev=ev, segs=segs, seq=seq))
+    fa.close()
 
     with open(opts.out_prefix + ".fa", "w") as fh:
         for c in contigs:
@@ -882,10 +988,12 @@ def main(argv=None):
         "PG": [{"ID": "bpview", "PN": "bpview", "VN": __version__, "CL": " ".join(sys.argv)}]})
     tmp = opts.out_prefix + ".unsorted.bam"
     summaries = []
-    with pysam.AlignmentFile(tmp, "wb", header=header) as ob, open(opts.out_prefix + ".bed", "w") as bed, \
+    workdir = os.path.dirname(os.path.abspath(opts.out_prefix))
+    # the Projector first: its workers fork before the output files are open
+    with Projector(contigs, opts, header, threads, workdir) as projected, \
+            pysam.AlignmentFile(tmp, "wb", header=header) as ob, open(opts.out_prefix + ".bed", "w") as bed, \
             open(opts.out_prefix + ".gtf", "w") as gtf:
-        for tid, c in enumerate(contigs):
-            recs, counts, skipped = project_event(bam, c["ev"], c["segs"], tid, opts, header)
+        for c, (recs, counts, skipped) in zip(contigs, projected):
             for r in recs:
                 ob.write(r)
             for line in exon_bed(c["name"], c["segs"], c["ev"], genes):
@@ -914,7 +1022,7 @@ def main(argv=None):
                 fusion_fraction_3p=round(j / (j + nd["wt3"]), 3) if j + nd["wt3"] else None,
                 records_drawn=len(recs), skipped_length_mismatch=skipped,
                 **fi_fields(ev, c["segs"], nd, counts["dup"], genes)))
-    pysam.sort("-o", opts.out_prefix + ".bam", tmp)
+    pysam.sort("-@", str(threads), "-o", opts.out_prefix + ".bam", tmp)
     os.remove(tmp)
     pysam.index(opts.out_prefix + ".bam")
     bgzip_index(opts.out_prefix + ".bed", "bed")
