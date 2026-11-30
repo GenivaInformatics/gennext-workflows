@@ -63,8 +63,9 @@ under FusionInspector-like names: left/right_local_breakpoint, left/right_breakp
 left/right_gene_locus. The counts are unique (non-duplicate) fragments; the *_with_dups
 counts include PCR duplicates, which is closer to what FusionInspector reported.
 
-Events are projected in --threads worker processes (0.5.0; default: the CPUs the container may use, at most
-one per 5 GiB of its memory limit, since a worker on a highly expressed partner needs that much).
+Events are projected in --threads worker processes (0.5.0; default: the CPUs the container may use). The
+count never exceeds one worker per 5 GiB of the memory budget (--max-memory, default the container's memory
+limit): a worker on a highly expressed partner needs that much.
 Each event is projected on its own, so the outputs don't depend on the number of workers: every
 output file is byte-identical whatever --threads is (the BAM's @PG command line aside). Records of
 one event are written in the fragments' md5 order, so ties in the coordinate sort no longer depend
@@ -860,11 +861,14 @@ def available_memory():
     return None
 
 
-def default_threads():
-    """Workers for --threads 0: the CPUs available, but no more than the memory allows WORKER_MEMORY each."""
-    mem = available_memory()
-    by_mem = max(1, mem // WORKER_MEMORY) if mem else available_cpus()
-    return max(1, min(available_cpus(), by_mem))
+def choose_workers(threads=0, max_memory=None):
+    """Worker count: `threads` (0 = the CPUs available), never more than the memory budget allows at
+    WORKER_MEMORY each. The budget is `max_memory` bytes when given, else the cgroup limit / MemAvailable;
+    it caps an explicit --threads too, so a pod can't be talked into more workers than its memory holds."""
+    want = threads or available_cpus()
+    mem = max_memory or available_memory()
+    by_mem = max(1, mem // WORKER_MEMORY) if mem else want
+    return max(1, min(want, by_mem))
 
 
 def _trim_heap():
@@ -966,15 +970,21 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=0,
                     help="worker processes projecting events, and samtools sort threads; outputs don't depend on "
                          "it. Each worker can need up to ~5 GB on highly expressed partners. Default 0: the CPUs "
-                         "available (capped by the container's CPU limit), at most one per 5 GiB of the memory "
-                         "limit")
+                         "available (capped by the container's CPU limit). Either way at most one worker per "
+                         "5 GiB of the memory budget (--max-memory)")
+    ap.add_argument("--max-memory", type=float, default=0,
+                    help="memory budget in GiB that caps the worker count, also an explicit --threads "
+                         "(default 0: the container's memory limit, else the host's available memory)")
     ap.add_argument("--version", action="version", version=__version__)
     opts = ap.parse_args(argv)
     if opts.threads < 0:
         ap.error("--threads must be 0 (auto) or more")
-    threads = opts.threads or default_threads()
-    print(f"bpview {__version__}: {threads} worker(s) (cpus {available_cpus()}, memory "
-          f"{(available_memory() or 0) / (1 << 30):.1f} GiB)", file=sys.stderr)
+    if opts.max_memory < 0:
+        ap.error("--max-memory must be 0 (auto) or more")
+    budget = int(opts.max_memory * (1 << 30)) or available_memory()
+    threads = choose_workers(opts.threads, budget)
+    print(f"bpview {__version__}: {threads} worker(s) (--threads {opts.threads}, cpus {available_cpus()}, "
+          f"memory budget {(budget or 0) / (1 << 30):.1f} GiB)", file=sys.stderr)
 
     arriba = load_arriba(opts.arriba_tsv) if opts.arriba_tsv and os.path.getsize(opts.arriba_tsv) else []
     starf = load_starfusion(opts.starfusion_tsv) if opts.starfusion_tsv and os.path.getsize(opts.starfusion_tsv) else []

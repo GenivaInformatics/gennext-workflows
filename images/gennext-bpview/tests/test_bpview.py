@@ -248,10 +248,12 @@ def test_threads_and_hash_seed(seeds=("0", "1", "2", "3", "4", "5")):
         for i, seed in enumerate(seeds):
             threads = (1, 4, 2, 3, 6, 1)[i % 6]
             out = os.path.join(d, f"run{i}")
-            subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", bam, "--fasta", fa, "--gtf", gtf,
+            r = subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", bam, "--fasta", fa, "--gtf", gtf,
                             "--arriba-tsv", arriba, "--starfusion-tsv", sf, "--out-prefix", out,
-                            "--threads", str(threads)],
-                           check=True, env=dict(os.environ, PYTHONHASHSEED=seed))
+                            # the fixture is tiny: a large budget so the memory cap doesn't reduce the workers
+                            "--threads", str(threads), "--max-memory", "64"],
+                           check=True, env=dict(os.environ, PYTHONHASHSEED=seed), capture_output=True, text=True)
+            assert f": {threads} worker(s)" in r.stderr, r.stderr  # the parallel path really ran
             outs.append(out)
         ref = outs[0]
         assert json.load(open(ref + ".events.json"))["n_events"] == 6
@@ -270,12 +272,19 @@ def test_threads_and_hash_seed(seeds=("0", "1", "2", "3", "4", "5")):
 def test_threads_flag():
     import bpview
     assert 1 <= bpview.available_cpus() <= (os.cpu_count() or 1)
-    assert 1 <= bpview.default_threads() <= bpview.available_cpus()
+    assert 1 <= bpview.choose_workers() <= bpview.available_cpus()
     mem = bpview.available_memory()
-    assert mem is None or bpview.default_threads() <= max(1, mem // bpview.WORKER_MEMORY)
+    assert mem is None or bpview.choose_workers() <= max(1, mem // bpview.WORKER_MEMORY)
+    # the memory budget caps an explicit --threads too
+    gib = 1 << 30
+    assert bpview.choose_workers(16, 12 * gib) == 2 and bpview.choose_workers(16, 32 * gib) == 6
+    assert bpview.choose_workers(4, 64 * gib) == 4 and bpview.choose_workers(8, 1 * gib) == 1
     r = subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", "x", "--fasta", "x", "--gtf", "x",
                         "--out-prefix", "x", "--threads", "-1"], capture_output=True, text=True)
     assert r.returncode == 2 and "--threads" in r.stderr, r.stderr
+    r = subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", "x", "--fasta", "x", "--gtf", "x",
+                        "--out-prefix", "x", "--max-memory", "-2"], capture_output=True, text=True)
+    assert r.returncode == 2 and "--max-memory" in r.stderr, r.stderr
 
 
 def main():
