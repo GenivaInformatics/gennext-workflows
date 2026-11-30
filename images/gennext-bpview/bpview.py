@@ -63,7 +63,8 @@ under FusionInspector-like names: left/right_local_breakpoint, left/right_breakp
 left/right_gene_locus. The counts are unique (non-duplicate) fragments; the *_with_dups
 counts include PCR duplicates, which is closer to what FusionInspector reported.
 
-Events are projected in --threads worker processes (0.5.0; default: the CPUs the container may use).
+Events are projected in --threads worker processes (0.5.0; default: the CPUs the container may use, at most
+one per 5 GiB of its memory limit, since a worker on a highly expressed partner needs that much).
 Each event is projected on its own, so the outputs don't depend on the number of workers: every
 output file is byte-identical whatever --threads is (the BAM's @PG command line aside). Records of
 one event are written in the fragments' md5 order, so ties in the coordinate sort no longer depend
@@ -833,6 +834,49 @@ def available_cpus():
     return max(1, n)
 
 
+# Peak memory of one worker. An event's reads are all held while it is classified, so a highly expressed partner
+# costs a lot: MSMB in prostate RNA (~630k fragments per event, in ~200 events of MP286-26/MP289-26) took
+# workers to 5.3 GB.
+WORKER_MEMORY = 5 << 30
+
+
+def available_memory():
+    """Bytes this process may use: the cgroup memory limit (a container's), else the host's MemAvailable."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path) as fh:
+                v = fh.read().strip()
+            if v != "max" and int(v) < (1 << 60):  # cgroup v1 reports "no limit" as a huge number
+                return int(v)
+        except (OSError, ValueError):
+            pass
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def default_threads():
+    """Workers for --threads 0: the CPUs available, but no more than the memory allows WORKER_MEMORY each."""
+    mem = available_memory()
+    by_mem = max(1, mem // WORKER_MEMORY) if mem else available_cpus()
+    return max(1, min(available_cpus(), by_mem))
+
+
+def _trim_heap():
+    """Hand the heap freed by the last event back to the system: without it a worker keeps its largest
+    event's footprint, and N idle-but-bloated workers add up."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 _W = {}  # the projection job, set before the workers fork (they inherit it rather than unpickle it)
 
 
@@ -849,6 +893,8 @@ def _project_one(tid):
     with pysam.AlignmentFile(path, "wbu", header=header) as ob:
         for r in recs:
             ob.write(r)
+    del recs
+    _trim_heap()
     return path, counts, skipped
 
 
@@ -918,13 +964,17 @@ def main(argv=None):
     ap.add_argument("--keep-dups", choices=("none", "evidence", "all"), default="evidence")
     ap.add_argument("--dup-window", type=int, default=500)
     ap.add_argument("--threads", type=int, default=0,
-                    help="worker processes projecting events, and samtools sort threads (default 0: the CPUs "
-                         "available, capped by the container's CPU limit); outputs don't depend on it")
+                    help="worker processes projecting events, and samtools sort threads; outputs don't depend on "
+                         "it. Each worker can need up to ~5 GB on highly expressed partners. Default 0: the CPUs "
+                         "available (capped by the container's CPU limit), at most one per 5 GiB of the memory "
+                         "limit")
     ap.add_argument("--version", action="version", version=__version__)
     opts = ap.parse_args(argv)
     if opts.threads < 0:
         ap.error("--threads must be 0 (auto) or more")
-    threads = opts.threads or available_cpus()
+    threads = opts.threads or default_threads()
+    print(f"bpview {__version__}: {threads} worker(s) (cpus {available_cpus()}, memory "
+          f"{(available_memory() or 0) / (1 << 30):.1f} GiB)", file=sys.stderr)
 
     arriba = load_arriba(opts.arriba_tsv) if opts.arriba_tsv and os.path.getsize(opts.arriba_tsv) else []
     starf = load_starfusion(opts.starfusion_tsv) if opts.starfusion_tsv and os.path.getsize(opts.starfusion_tsv) else []

@@ -270,6 +270,9 @@ def test_threads_and_hash_seed(seeds=("0", "1", "2", "3", "4", "5")):
 def test_threads_flag():
     import bpview
     assert 1 <= bpview.available_cpus() <= (os.cpu_count() or 1)
+    assert 1 <= bpview.default_threads() <= bpview.available_cpus()
+    mem = bpview.available_memory()
+    assert mem is None or bpview.default_threads() <= max(1, mem // bpview.WORKER_MEMORY)
     r = subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", "x", "--fasta", "x", "--gtf", "x",
                         "--out-prefix", "x", "--threads", "-1"], capture_output=True, text=True)
     assert r.returncode == 2 and "--threads" in r.stderr, r.stderr
