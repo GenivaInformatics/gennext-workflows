@@ -2,6 +2,7 @@
 
 Run: python tests/test_bpview.py   (needs pysam; bpview.py one directory up)
 """
+import collections
 import json
 import os
 import random
@@ -220,10 +221,192 @@ def test_single_record_junctions():
         assert ib.get("itd_fwd") not in ("junction", "junction_weak"), ib
 
 
+OUT_FILES = (".fa", ".fa.fai", ".bed", ".bed.gz", ".bed.gz.tbi", ".gtf", ".gtf.gz", ".gtf.gz.tbi", ".events.json")
+
+
+def bam_content(path):
+    """A BAM's header without @PG (the command line names --threads) and its records in file order."""
+    with pysam.AlignmentFile(path) as b:
+        h = b.header.to_dict()
+        h.pop("PG", None)
+        return h, [r.to_string() for r in b]
+
+
+def test_threads_and_hash_seed(seeds=("0", "1", "2", "3", "4", "5")):
+    """0.5.0: outputs don't depend on --threads (worker processes) or on PYTHONHASHSEED: every file is
+    byte-identical and the BAM holds the same records in the same order. junc0 and its PCR copy junc1
+    have identical records (a tie in the coordinate sort), which 0.4.2 wrote in set order."""
+    import filecmp
+    with tempfile.TemporaryDirectory() as d:
+        fa, gtf, bam, arriba, sf = write_inputs(d)
+        # more events over the same reads, each its own contig, so that several workers get work
+        with open(arriba, "a") as fh:
+            for s1, s2 in ((-100, 100), (-300, 50), (-50, 300), (-200, 200), (-400, 400)):
+                fh.write(f"G1\tG2\t+/+\t+/+\tchrA:{BP1 + s1}\tchrB:{BP2 + s2}\t1\t0\t0\tlow\tdownstream\tupstream\t"
+                         ".\tjunc0,junc1\n")
+        outs = []
+        for i, seed in enumerate(seeds):
+            threads = (1, 4, 2, 3, 6, 1)[i % 6]
+            out = os.path.join(d, f"run{i}")
+            r = subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", bam, "--fasta", fa, "--gtf", gtf,
+                            "--arriba-tsv", arriba, "--starfusion-tsv", sf, "--out-prefix", out,
+                            # the fixture is tiny: a large budget so the memory cap doesn't reduce the workers
+                            "--threads", str(threads), "--max-memory", "64"],
+                           check=True, env=dict(os.environ, PYTHONHASHSEED=seed), capture_output=True, text=True)
+            assert f": {threads} worker(s)" in r.stderr, r.stderr  # the parallel path really ran
+            outs.append(out)
+        ref = outs[0]
+        assert json.load(open(ref + ".events.json"))["n_events"] == 6
+        ref_bam = bam_content(ref + ".bam")
+        # the fixture has ties: junc0 and junc1 records on the same contig and position
+        pos = collections.Counter(tuple(r.split("\t")[2:4]) for r in ref_bam[1] if r.startswith(("junc0\t", "junc1\t")))
+        assert sum(1 for n in pos.values() if n >= 2) >= 4, pos
+        for out in outs[1:]:
+            for ext in OUT_FILES:
+                assert filecmp.cmp(ref + ext, out + ext, shallow=False), (out, ext)
+            assert bam_content(out + ".bam") == ref_bam, out
+        # no part files left behind
+        assert not [f for f in os.listdir(d) if f.startswith(".bpview-parts.")], os.listdir(d)
+
+
+def write_random_reads(d, n=400, seed=7, probes=()):
+    """A BAM of random pairs over both genes: soft clips, splice gaps, deletions and insertions, reads across
+    the breakpoints and the segment edges, PCR duplicates, and some mates on the other chromosome. `probes`
+    (chrom, 1-based breakpoint): reads whose deletion straddles it, so that their aligned part ends 1-6 bp
+    before it, or starts 1-6 bp after it (the wt5/wt3 cut-off is 3 bp)."""
+    rnd = random.Random(seed)
+    seqs = {"chrA": CHR_A, "chrB": CHR_B}
+    hdr = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6", "SO": "coordinate"},
+                                           "SQ": [{"SN": "chrA", "LN": 3000}, {"SN": "chrB", "LN": 3000}]})
+
+    def cigar():
+        k = rnd.randrange(6)
+        a, b = rnd.randint(15, 60), rnd.randint(15, 60)
+        return [[(0, a + b)], [(4, rnd.randint(3, 20)), (0, a + b)], [(0, a), (3, rnd.randint(30, 400)), (0, b)],
+                [(0, a), (2, rnd.randint(1, 6)), (0, b)], [(0, a), (1, rnd.randint(1, 4)), (0, b)],
+                [(0, a + b), (4, rnd.randint(3, 20))]][k]
+
+    def rec(name, chrom, start, cig, r1, rev, dup):
+        r = pysam.AlignedSegment(hdr)
+        q = sum(ln for op, ln in cig if op in (0, 1, 4))
+        r.query_name, r.reference_id, r.reference_start = name, 0 if chrom == "chrA" else 1, start
+        r.cigartuples = cig
+        r.query_sequence = "".join(rnd.choice("ACGT") for _ in range(q))
+        r.query_qualities = pysam.qualitystring_to_array("I" * q)
+        r.mapping_quality = 60
+        r.is_paired, r.is_read1, r.is_read2, r.is_reverse, r.is_duplicate = True, r1, not r1, rev, dup
+        return r
+
+    recs = []
+    for i in range(n):
+        chrom = rnd.choice(("chrA", "chrB"))
+        hot = (BP1 if chrom == "chrA" else BP2) + rnd.randint(-450, 450)  # near the breakpoints
+        cig1, cig2 = cigar(), cigar()
+        s1 = max(0, min(2500, hot if rnd.random() < 0.7 else rnd.randint(0, 2500)))
+        c2 = chrom if rnd.random() < 0.9 else ("chrB" if chrom == "chrA" else "chrA")
+        s2 = max(0, min(2500, s1 + rnd.randint(-300, 300) if c2 == chrom else rnd.randint(300, 1500)))
+        dup = rnd.random() < 0.15
+        a, b = rec(f"r{i}", chrom, s1, cig1, True, False, dup), rec(f"r{i}", c2, s2, cig2, False, True, dup)
+        for x, y in ((a, b), (b, a)):
+            x.next_reference_id, x.next_reference_start = y.reference_id, y.reference_start
+        recs += [a, b]
+    for chrom, pos in probes:
+        for x in range(1, 7):
+            for name, start in ((f"pa_{chrom}_{pos}_{x}", pos - x - 30), (f"pb_{chrom}_{pos}_{x}", pos + x - 39)):
+                a = rec(name, chrom, start, [(0, 30), (2, 8), (0, 30)], True, False, False)
+                b = rec(name, chrom, start + 150, [(0, 60)], False, True, False)
+                for x_, y_ in ((a, b), (b, a)):
+                    x_.next_reference_id, x_.next_reference_start = y_.reference_id, y_.reference_start
+                recs += [a, b]
+    bam = os.path.join(d, "random.bam")
+    with pysam.AlignmentFile(bam + ".u", "wb", header=hdr) as o:
+        for r in recs:
+            o.write(r)
+    pysam.sort("-o", bam, bam + ".u")
+    pysam.index(bam)
+    return bam
+
+
+def test_fast_path():
+    """0.5.0: classifying the fragments fast_class can tell without projecting them gives the same outputs as
+    classifying every fragment, and the check mode (each fast decision re-done in full) passes. Events in all
+    four orientations, so both segments are tried reverse-complemented."""
+    import filecmp
+    with tempfile.TemporaryDirectory() as d:
+        fa, gtf, _bam, _arriba, _sf = write_inputs(d)
+        bps = []
+        for k in range(1, 13):
+            s1, s2 = ((0, 0), (-120, 90), (150, -200))[(k - 1) % 3]
+            bps.append((BP1 + s1 + 23 * (k // 3), BP2 + s2 - 17 * (k // 3)))
+        bam = write_random_reads(d, probes=[(c, p) for b1, b2 in bps for c, p in (("chrA", b1), ("chrB", b2))])
+        arriba = os.path.join(d, "arriba_random.tsv")
+        with open(arriba, "w") as fh:
+            fh.write("#gene1\tgene2\tstrand1(gene/fusion)\tstrand2(gene/fusion)\tbreakpoint1\tbreakpoint2\t"
+                     "split_reads1\tsplit_reads2\tdiscordant_mates\tconfidence\tdirection1\tdirection2\ttags\t"
+                     "read_identifiers\n")
+            k = 0
+            for d1 in ("downstream", "upstream"):
+                for d2 in ("upstream", "downstream"):
+                    for s1, s2 in ((0, 0), (-120, 90), (150, -200)):
+                        k += 1
+                        s1, s2 = s1 + 23 * (k // 3), s2 - 17 * (k // 3)  # one contig per orientation, too
+                        fh.write(f"G1\tG2\t+/+\t+/+\tchrA:{BP1 + s1}\tchrB:{BP2 + s2}\t1\t0\t0\tlow\t{d1}\t{d2}\t.\t"
+                                 f"r{k},r{k + 50}\n")
+        outs = {}
+        for name, env in (("slow", {"BPVIEW_FAST_PATH": "0"}), ("fast", {"BPVIEW_CHECK_FAST_PATH": "1"}),
+                          ("fast_ctx3", {"BPVIEW_CHECK_FAST_PATH": "1"})):
+            out = os.path.join(d, name)
+            ctx = "3" if name == "fast_ctx3" else "40"
+            subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", bam, "--fasta", fa, "--gtf", gtf,
+                            "--arriba-tsv", arriba, "--out-prefix", out, "--threads", "2", "--max-memory", "64",
+                            "--max-context", ctx], check=True, capture_output=True, env=dict(os.environ, **env))
+            outs[name] = out
+        doc = json.load(open(outs["slow"] + ".events.json"))
+        assert doc["n_events"] == 12, doc["n_events"]
+        cls = collections.Counter()
+        for e in doc["events"]:
+            cls.update(e["fragments_nondup"])
+            cls.update(e["fragments_dup"])
+        assert all(cls[c] > 0 for c in ("other", "wt5", "wt3", "spanning")), cls  # the fixture reaches each class
+        for ext in OUT_FILES:
+            assert filecmp.cmp(outs["slow"] + ext, outs["fast"] + ext, shallow=False), ext
+        assert bam_content(outs["slow"] + ".bam") == bam_content(outs["fast"] + ".bam")
+        # a small --max-context: the drawn candidates are the lowest-ranked of each class, kept by the heaps
+        slow3 = os.path.join(d, "slow_ctx3")
+        subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", bam, "--fasta", fa, "--gtf", gtf,
+                        "--arriba-tsv", arriba, "--out-prefix", slow3, "--threads", "1", "--max-context", "3"],
+                       check=True, capture_output=True, env=dict(os.environ, BPVIEW_FAST_PATH="0"))
+        for ext in OUT_FILES:
+            assert filecmp.cmp(slow3 + ext, outs["fast_ctx3"] + ext, shallow=False), ext
+        assert bam_content(slow3 + ".bam") == bam_content(outs["fast_ctx3"] + ".bam")
+
+
+def test_threads_flag():
+    import bpview
+    assert 1 <= bpview.available_cpus() <= (os.cpu_count() or 1)
+    assert 1 <= bpview.choose_workers() <= bpview.available_cpus()
+    mem = bpview.available_memory()
+    assert mem is None or bpview.choose_workers() <= max(1, mem // bpview.WORKER_MEMORY)
+    # the memory budget caps an explicit --threads too
+    gib = 1 << 30
+    assert bpview.choose_workers(16, 12 * gib) == 4 and bpview.choose_workers(16, 32 * gib) == 10
+    assert bpview.choose_workers(4, 64 * gib) == 4 and bpview.choose_workers(8, 2 * gib) == 1
+    r = subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", "x", "--fasta", "x", "--gtf", "x",
+                        "--out-prefix", "x", "--threads", "-1"], capture_output=True, text=True)
+    assert r.returncode == 2 and "--threads" in r.stderr, r.stderr
+    r = subprocess.run([sys.executable, BPVIEW, "--sample-id", "T", "--bam", "x", "--fasta", "x", "--gtf", "x",
+                        "--out-prefix", "x", "--max-memory", "-2"], capture_output=True, text=True)
+    assert r.returncode == 2 and "--max-memory" in r.stderr, r.stderr
+
+
 def main():
+    sys.path.insert(0, os.path.join(HERE, ".."))
     test_gene_names()
     test_single_record_junctions()
     test_merge()
+    test_threads_flag()
+    test_threads_and_hash_seed()
+    test_fast_path()
     with tempfile.TemporaryDirectory() as d:
         fa, gtf, bam, arriba, sf = write_inputs(d)
         out = os.path.join(d, "out")

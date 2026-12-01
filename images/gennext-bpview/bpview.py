@@ -62,19 +62,34 @@ under FusionInspector-like names: left/right_local_breakpoint, left/right_breakp
 (chr:pos:strand), junction_read_count, spanning_frag_count, splice_type, annots and
 left/right_gene_locus. The counts are unique (non-duplicate) fragments; the *_with_dups
 counts include PCR duplicates, which is closer to what FusionInspector reported.
+
+Events are projected in --threads worker processes (0.5.0; default: the CPUs the container may use). The
+count never exceeds one worker per 3 GiB of the memory budget (--max-memory, default the container's memory
+limit): a worker on a highly expressed partner needs that much.
+Each event is projected on its own, so the outputs don't depend on the number of workers: every
+output file is byte-identical whatever --threads is (the BAM's @PG command line aside). Records of
+one event are written in the fragments' md5 order, so ties in the coordinate sort no longer depend
+on Python's per-process string hashing either.
 """
 import argparse
 import collections
+import concurrent.futures
 import gzip
 import hashlib
+import heapq
+import itertools
 import json
+import math
+import multiprocessing
 import os
 import re
+import shutil
 import sys
+import tempfile
 
 import pysam
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
 
 REF_CONSUME = {0, 2, 3, 7, 8}
 QRY_CONSUME = {0, 1, 4, 7, 8}
@@ -548,45 +563,176 @@ def classify_mate(rl, segs, junction, min_anchor):
     return chosen, cig, s_out, q_out, tag
 
 
+def classify_fragment(recs, segs, junction, min_anchor):
+    """One fragment's records -> ({is_read1: [chosen, cigar, seq, qual, class]}, mates skipped for a length
+    mismatch). Mates on opposite segments that are both other/chimeric_other become spanning."""
+    mates = {True: [r for r in recs if r.is_read1 or not r.is_paired], False: [r for r in recs if r.is_read2]}
+    final, skipped = {}, 0
+    for is_r1, rl in mates.items():
+        if not rl:
+            continue
+        res = classify_mate(rl, segs, junction, min_anchor)
+        if res == "len_mismatch":
+            skipped += 1
+        elif res:
+            final[is_r1] = list(res)
+    tags = {v[4] for v in final.values()}
+    if len(final) == 2 and "junction" not in tags:
+        sides = {0 if v[0]["cstart"] < junction else 1 for v in final.values()}
+        if sides == {0, 1} and all(v[4] in ("other", "chimeric_other") for v in final.values()):
+            for v in final.values():
+                v[4] = "spanning"
+    return final, skipped
+
+
+def fast_class(recs, segs, junction):
+    """The class classify_fragment gives this fragment, computed without projecting it, or None when the
+    fragment needs the full classification (0.5.0 fast path). It applies when each mate is a single record
+    (read 1 / read 2, or an unpaired read), not supplementary, without SA tag or hard clip, with its whole
+    sequence in its CIGAR, overlapping one segment only (the same one for both mates) with an aligned block
+    inside it. Such a mate can't be junction, spanning or chimeric_other: it is wt5/wt3 when it runs past its
+    segment (its alignment is clipped there) and the projected aligned part ends within 3 bp of the junction,
+    otherwise other; the fragment takes its mates' best class. Most reads of a highly expressed partner are
+    like this (MSMB: ~600k fragments per event, inside its segment or running across the breakpoint)."""
+    if len(recs) == 2:
+        a, b = recs
+        if not (a.is_paired and b.is_paired and a.is_read1 != a.is_read2 and b.is_read1 != b.is_read2
+                and a.is_read1 != b.is_read1):
+            return None
+    elif len(recs) == 1:
+        a = recs[0]
+        if (a.is_read1 == a.is_read2) if a.is_paired else a.is_read2:
+            return None
+    else:
+        return None
+    side, best = None, "other"
+    for r in recs:
+        if r.is_supplementary or r.has_tag("SA"):
+            return None
+        start, end = r.reference_start + 1, r.reference_end
+        if end is None:
+            return None
+        chrom, i = r.reference_name, None
+        for k, s in enumerate(segs):
+            if s.chrom == chrom and s.start <= end and start <= s.end:
+                if i is not None:
+                    return None  # reaches both segments
+                i = k
+        if i is None or (side is not None and side != i):
+            return None
+        side = i
+        seg = segs[i]
+        # the aligned (M/=/X) pieces inside the segment: project() keeps the first through the last of them
+        q, pos, first, last = 0, start, None, None
+        for op, ln in r.cigartuples:
+            if op == 5:
+                return None
+            if op in QRY_CONSUME:
+                q += ln
+            if op in REF_CONSUME:
+                if op in (0, 7, 8):
+                    lo = pos if pos > seg.start else seg.start
+                    hi = pos + ln - 1
+                    if hi > seg.end:
+                        hi = seg.end
+                    if lo <= hi:
+                        if first is None:
+                            first = lo
+                        last = hi
+                pos += ln
+        if first is None or not r.query_length or q != r.query_length:
+            return None
+        if start < seg.start or end > seg.end:  # runs past the segment: clipped at its edge
+            cstart = seg.to_contig(last if seg.rc else first)
+            cend = cstart + last - first + 1
+            if min(abs(cstart - junction), abs(cend - junction)) <= 3:
+                tag = "wt5" if i == 0 else "wt3"
+                if SORT_ORDER[tag] < SORT_ORDER[best]:
+                    best = tag
+    return best
+
+
+# BPVIEW_CHECK_FAST_PATH=1: classify every fast-path fragment in full as well and fail on any difference
+# (tests and release checks on real samples).
+FAST_PATH_CHECK = os.environ.get("BPVIEW_CHECK_FAST_PATH") == "1"
+# BPVIEW_FAST_PATH=0: classify every fragment in full (the outputs are the same; for tests and comparisons).
+FAST_PATH = os.environ.get("BPVIEW_FAST_PATH", "1") != "0"
+
+
+def _check_fast(qn, recs, cls, dup, segs, junction, min_anchor):
+    final, skipped = classify_fragment(recs, segs, junction, min_anchor)
+    fcls = min((v[4] for v in final.values()), key=lambda t: SORT_ORDER[t]) if final else None
+    fdup = any(v[0]["src"].is_duplicate for v in final.values())
+    if fcls != cls or skipped or fdup != dup or len(final) != len(recs):
+        raise AssertionError(f"fast path misjudged {qn}: {cls} vs {fcls}, skipped {skipped}, dup {dup} vs {fdup}")
+
+
+class _Desc:
+    """Reverses the order of a key, for a max-heap with heapq."""
+    __slots__ = ("k",)
+
+    def __init__(self, k):
+        self.k = k
+
+    def __lt__(self, other):
+        return self.k > other.k
+
+
 def project_event(bam, ev, segs, tid, opts, header):
     """Project all reads overlapping the event's segments. Returns (records, counts)."""
     junction = segs[0].off + segs[0].len  # contig 0-based index of the first 3' base
     by_q = collections.defaultdict(list)
     for s, bp in zip(segs, (ev["pos1"], ev["pos2"])):
         for r in bam.fetch(s.chrom, s.start - 1, s.end):
-            if r.is_unmapped or r.is_secondary:
+            flag = r.flag
+            if flag & 0x104:  # unmapped or secondary
                 continue
             # duplicates only matter for junction/chimeric evidence near the breakpoint
-            if r.is_duplicate and not (r.reference_start - opts.dup_window <= bp <= r.reference_end + opts.dup_window):
+            if flag & 0x400 and not (r.reference_start - opts.dup_window <= bp <= r.reference_end + opts.dup_window):
                 continue
             by_q[r.query_name].append(r)
 
+    cited = {c: ev.get("cited_" + c) or set() for c in CALLERS}
+    cited_any = set().union(*cited.values())
+    md5 = {}
     frags = {}
+    # Fragments whose class fast_class can tell skip the full classification: only their class, duplicate flag
+    # and md5 rank matter, unless they are among the max_context drawn of their class, and those are classified
+    # when drawn. Their records are kept only for the max_context lowest-ranked candidates of each class (a
+    # max-heap on the md5 key per class), so memory doesn't grow with the reads of a highly expressed partner.
+    fast = {}  # qn -> [class, dup, records or None]
+    heaps = collections.defaultdict(list)
+    bound = opts.max_context if opts.max_context else None
     skipped = 0
-    for qn, recs in by_q.items():
-        uniq = {}
-        for r in recs:
-            uniq[(r.is_read1, r.is_supplementary, r.reference_name, r.reference_start, r.cigarstring)] = r
-        recs = list(uniq.values())
-        mates = {True: [r for r in recs if r.is_read1 or not r.is_paired], False: [r for r in recs if r.is_read2]}
-        final = {}
-        for is_r1, rl in mates.items():
-            if not rl:
-                continue
-            res = classify_mate(rl, segs, junction, opts.min_anchor)
-            if res == "len_mismatch":
-                skipped += 1
-            elif res:
-                final[is_r1] = list(res)
-        if not final:
+    while by_q:
+        qn, recs = by_q.popitem()  # popped, so the records of fragments not drawn are freed as we go
+        if len(recs) > 1 and not (len(recs) == 2 and recs[0].is_read1 != recs[1].is_read1):
+            uniq = {}
+            for r in recs:
+                uniq[(r.is_read1, r.is_supplementary, r.reference_name, r.reference_start, r.cigarstring)] = r
+            recs = list(uniq.values())
+        key = md5[qn] = hashlib.md5(qn.encode()).hexdigest()
+        cls = fast_class(recs, segs, junction) if FAST_PATH and qn not in cited_any else None
+        if cls is not None:
+            dup = recs[0].is_duplicate or (len(recs) == 2 and recs[1].is_duplicate)
+            entry = fast[qn] = [cls, dup, recs]
+            if FAST_PATH_CHECK:
+                _check_fast(qn, recs, cls, dup, segs, junction, opts.min_anchor)
+            if dup and opts.keep_dups != "all":
+                entry[2] = None  # never drawn
+            elif bound is not None:
+                h = heaps[cls]
+                if len(h) < bound:
+                    heapq.heappush(h, (_Desc(key), qn))
+                elif key < h[0][0].k:  # ranks before the class's current last candidate, which drops out
+                    fast[heapq.heapreplace(h, (_Desc(key), qn))[1]][2] = None
+                else:
+                    entry[2] = None
             continue
-        tags = {v[4] for v in final.values()}
-        if len(final) == 2 and "junction" not in tags:
-            sides = {0 if v[0]["cstart"] < junction else 1 for v in final.values()}
-            if sides == {0, 1} and all(v[4] in ("other", "chimeric_other") for v in final.values()):
-                for v in final.values():
-                    v[4] = "spanning"
-        frags[qn] = final
+        final, n_skipped = classify_fragment(recs, segs, junction, opts.min_anchor)
+        skipped += n_skipped
+        if final:
+            frags[qn] = final
 
     # fragment class = best class among its mates
     def frag_class(final):
@@ -600,14 +746,25 @@ def project_event(bam, ev, segs, tid, opts, header):
                 return v[0].get("anchor")
         return None
 
-    cited = {c: ev.get("cited_" + c) or set() for c in CALLERS}
     counts = dict(nondup=collections.Counter(), dup=collections.Counter(), start_sites=set(),
                   callers={c: dict(nondup=collections.Counter(), dup=collections.Counter(), split_5p=0, split_3p=0,
                                    found=set()) for c in CALLERS})
     keep = set()
     shown = collections.Counter()
     callers_of = {}
-    for qn in sorted(frags, key=lambda q: hashlib.md5(q.encode()).hexdigest()):
+    order = sorted(itertools.chain(frags, fast), key=md5.__getitem__)
+    for qn in order:
+        f = fast.get(qn)
+        if f is not None:  # wt5/wt3/other, cited by no caller: counted, and drawn among the first max_context
+            cls, dup = f[0], f[1]
+            counts["dup" if dup else "nondup"][cls] += 1
+            if not dup or opts.keep_dups == "all":
+                shown[cls] += 1
+                if not opts.max_context or shown[cls] <= opts.max_context:
+                    # among its class's lowest-ranked candidates, so its records were kept
+                    frags[qn] = classify_fragment(f[2], segs, junction, opts.min_anchor)[0]
+                    keep.add(qn)
+            continue
         final = frags[qn]
         cls = frag_class(final)
         dup = any(v[0]["src"].is_duplicate for v in final.values())
@@ -641,7 +798,7 @@ def project_event(bam, ev, segs, tid, opts, header):
                 keep.add(qn)
 
     out = []
-    for qn in keep:
+    for qn in (q for q in order if q in keep):  # md5 order: a set's order would vary with PYTHONHASHSEED
         final = frags[qn]
         group = frag_class(final)  # one class for the whole fragment, on both mates (XG)
         recs = {}
@@ -795,6 +952,143 @@ def exon_bed(name, segs, ev, genes):
     return [l for _, l in sorted(lines)]
 
 
+# ----------------------------------------------------------------------------- workers
+
+def available_cpus():
+    """CPUs this process may use: its affinity set, capped by the cgroup CPU quota (a container's CPU limit)."""
+    n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    quota = None
+    try:  # cgroup v2: "<quota> <period>", or "max <period>" without a limit
+        with open("/sys/fs/cgroup/cpu.max") as fh:
+            q, p = fh.read().split()[:2]
+        if q != "max":
+            quota = int(q) / int(p)
+    except (OSError, ValueError):
+        try:  # cgroup v1: quota -1 without a limit
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") as fh:
+                q = int(fh.read())
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us") as fh:
+                p = int(fh.read())
+            if q > 0 and p > 0:
+                quota = q / p
+        except (OSError, ValueError):
+            pass
+    if quota:
+        n = min(n, math.ceil(quota))
+    return max(1, n)
+
+
+# Peak memory of one worker. An event's reads are held while they are grouped by fragment; with the fast path
+# only the max_context drawn candidates per class keep theirs afterwards. Measured: 2.5 GB for one process on
+# MP286-26's heaviest events (KIT, FGFR1, IGFBP5: up to 1.5M fragments per event), 6.8 GB for four workers
+# and the parent over the whole sample (before the fast path: 5.3 GB per worker on MSMB-heavy events).
+WORKER_MEMORY = 3 << 30
+
+
+def available_memory():
+    """Bytes this process may use: the cgroup memory limit (a container's), else the host's MemAvailable."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path) as fh:
+                v = fh.read().strip()
+            if v != "max" and int(v) < (1 << 60):  # cgroup v1 reports "no limit" as a huge number
+                return int(v)
+        except (OSError, ValueError):
+            pass
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def choose_workers(threads=0, max_memory=None):
+    """Worker count: `threads` (0 = the CPUs available), never more than the memory budget allows at
+    WORKER_MEMORY each. The budget is `max_memory` bytes when given, else the cgroup limit / MemAvailable;
+    it caps an explicit --threads too, so a pod can't be talked into more workers than its memory holds."""
+    want = threads or available_cpus()
+    mem = max_memory or available_memory()
+    by_mem = max(1, mem // WORKER_MEMORY) if mem else want
+    return max(1, min(want, by_mem))
+
+
+def _trim_heap():
+    """Hand the heap freed by the last event back to the system: without it a worker keeps its largest
+    event's footprint, and N idle-but-bloated workers add up."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+_W = {}  # the projection job, set before the workers fork (they inherit it rather than unpickle it)
+
+
+def _init_worker():
+    # each worker opens its own handle: one inherited across fork would share its file offset
+    _W["bam"] = pysam.AlignmentFile(_W["opts"].bam)
+
+
+def _project_one(tid):
+    """Worker: project contig `tid`; its records go to an uncompressed part BAM, the rest is returned."""
+    c, header = _W["contigs"][tid], _W["header"]
+    recs, counts, skipped = project_event(_W["bam"], c["ev"], c["segs"], tid, _W["opts"], header)
+    path = os.path.join(_W["parts"], f"{tid}.bam")
+    with pysam.AlignmentFile(path, "wbu", header=header) as ob:
+        for r in recs:
+            ob.write(r)
+    del recs
+    _trim_heap()
+    return path, counts, skipped
+
+
+class Projector:
+    """Projects every contig's event, in `threads` worker processes (in this process when threads is 1).
+    Iterating yields (records, counts, skipped) per contig in contig order, as project_event returns them.
+    Events are independent, so the results don't depend on the number of workers. Enter it before
+    opening output files: the workers fork when it starts."""
+
+    def __init__(self, contigs, opts, header, threads, workdir):
+        self.contigs, self.opts, self.header = contigs, opts, header
+        self.threads = max(1, min(threads, len(contigs)))
+        self.workdir, self.parts, self.pool, self.futures = workdir, None, None, []
+
+    def __enter__(self):
+        if self.threads > 1:
+            self.parts = tempfile.mkdtemp(prefix=".bpview-parts.", dir=self.workdir)
+            _W.update(contigs=self.contigs, opts=self.opts, header=self.header, parts=self.parts)
+            # fork: workers share the parent's contigs and options without pickling them
+            self.pool = concurrent.futures.ProcessPoolExecutor(
+                self.threads, mp_context=multiprocessing.get_context("fork"), initializer=_init_worker)
+            self.futures = [self.pool.submit(_project_one, tid) for tid in range(len(self.contigs))]
+        return self
+
+    def __iter__(self):
+        if self.pool is None:
+            bam = pysam.AlignmentFile(self.opts.bam)
+            for tid, c in enumerate(self.contigs):
+                yield project_event(bam, c["ev"], c["segs"], tid, self.opts, self.header)
+            bam.close()
+            return
+        for f in self.futures:
+            path, counts, skipped = f.result()  # a worker's exception (or its death) is raised here
+            with pysam.AlignmentFile(path, "rb", check_sq=False) as part:
+                recs = list(part)
+            os.remove(path)
+            yield recs, counts, skipped
+
+    def __exit__(self, *exc):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            shutil.rmtree(self.parts, ignore_errors=True)
+            _W.clear()
+        return False
+
+
 # ----------------------------------------------------------------------------- main
 
 def main(argv=None):
@@ -817,8 +1111,24 @@ def main(argv=None):
                     help="max non-evidence fragments drawn per class per event (0 = all)")
     ap.add_argument("--keep-dups", choices=("none", "evidence", "all"), default="evidence")
     ap.add_argument("--dup-window", type=int, default=500)
+    ap.add_argument("--threads", type=int, default=0,
+                    help="worker processes projecting events, and samtools sort threads; outputs don't depend on "
+                         "it. Each worker can need up to ~2.5 GB on highly expressed partners. Default 0: the CPUs "
+                         "available (capped by the container's CPU limit). Either way at most one worker per "
+                         "3 GiB of the memory budget (--max-memory)")
+    ap.add_argument("--max-memory", type=float, default=0,
+                    help="memory budget in GiB that caps the worker count, also an explicit --threads "
+                         "(default 0: the container's memory limit, else the host's available memory)")
     ap.add_argument("--version", action="version", version=__version__)
     opts = ap.parse_args(argv)
+    if opts.threads < 0:
+        ap.error("--threads must be 0 (auto) or more")
+    if opts.max_memory < 0:
+        ap.error("--max-memory must be 0 (auto) or more")
+    budget = int(opts.max_memory * (1 << 30)) or available_memory()
+    threads = choose_workers(opts.threads, budget)
+    print(f"bpview {__version__}: {threads} worker(s) (--threads {opts.threads}, cpus {available_cpus()}, "
+          f"memory budget {(budget or 0) / (1 << 30):.1f} GiB)", file=sys.stderr)
 
     arriba = load_arriba(opts.arriba_tsv) if opts.arriba_tsv and os.path.getsize(opts.arriba_tsv) else []
     starf = load_starfusion(opts.starfusion_tsv) if opts.starfusion_tsv and os.path.getsize(opts.starfusion_tsv) else []
@@ -850,7 +1160,6 @@ def main(argv=None):
 
     genes = read_gtf(opts.gtf)
     fa = pysam.FastaFile(opts.fasta)
-    bam = pysam.AlignmentFile(opts.bam)
     fa_contigs = set(fa.references)
 
     contigs, used = [], set()
@@ -865,6 +1174,7 @@ def main(argv=None):
             continue
         used.add(name)
         contigs.append(dict(id=f"E{len(contigs) + 1:03d}", name=name, ev=ev, segs=segs, seq=seq))
+    fa.close()
 
     with open(opts.out_prefix + ".fa", "w") as fh:
         for c in contigs:
@@ -882,10 +1192,12 @@ def main(argv=None):
         "PG": [{"ID": "bpview", "PN": "bpview", "VN": __version__, "CL": " ".join(sys.argv)}]})
     tmp = opts.out_prefix + ".unsorted.bam"
     summaries = []
-    with pysam.AlignmentFile(tmp, "wb", header=header) as ob, open(opts.out_prefix + ".bed", "w") as bed, \
+    workdir = os.path.dirname(os.path.abspath(opts.out_prefix))
+    # the Projector first: its workers fork before the output files are open
+    with Projector(contigs, opts, header, threads, workdir) as projected, \
+            pysam.AlignmentFile(tmp, "wb", header=header) as ob, open(opts.out_prefix + ".bed", "w") as bed, \
             open(opts.out_prefix + ".gtf", "w") as gtf:
-        for tid, c in enumerate(contigs):
-            recs, counts, skipped = project_event(bam, c["ev"], c["segs"], tid, opts, header)
+        for c, (recs, counts, skipped) in zip(contigs, projected):
             for r in recs:
                 ob.write(r)
             for line in exon_bed(c["name"], c["segs"], c["ev"], genes):
@@ -914,7 +1226,7 @@ def main(argv=None):
                 fusion_fraction_3p=round(j / (j + nd["wt3"]), 3) if j + nd["wt3"] else None,
                 records_drawn=len(recs), skipped_length_mismatch=skipped,
                 **fi_fields(ev, c["segs"], nd, counts["dup"], genes)))
-    pysam.sort("-o", opts.out_prefix + ".bam", tmp)
+    pysam.sort("-@", str(threads), "-o", opts.out_prefix + ".bam", tmp)
     os.remove(tmp)
     pysam.index(opts.out_prefix + ".bam")
     bgzip_index(opts.out_prefix + ".bed", "bed")
