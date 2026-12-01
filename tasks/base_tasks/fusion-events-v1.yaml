@@ -18,7 +18,7 @@ spec:
     #   fusions/fusion-events/{s}_fusion_events.tsv, {s}_fusion_events_meta.tsv
     #   db/{s}_fusions.duckdb                          + tables fusion_events, fusion_events_meta
     - name: fusion-events
-      activeDeadlineSeconds: 3600
+      activeDeadlineSeconds: 5400
       inputs:
         parameters:
           - name: sample-id
@@ -38,11 +38,11 @@ spec:
         - name: results
           hostPath: {path: "{{inputs.parameters.results-dir}}", type: Directory}
       script:
-        image: bergun/gennext-bpview:0.6.2@sha256:5fa64a14570c6d4227135958bfd6177550027c684ce05be54f39149a6d084ad6
+        image: bergun/gennext-bpview:0.7.0@sha256:2bba9bdf7c895cf9d4d976d3050d22d84120101cc3e3440fe25db8613312fd6e
         command: [bash]
         resources:
-          requests: {cpu: "1", memory: 3Gi}
-          limits: {memory: 12Gi}
+          requests: {cpu: "8", memory: 24Gi}
+          limits: {memory: 24Gi}
         volumeMounts:
           - {name: bam, mountPath: /mnt/input/bam, readOnly: true}
           - {name: ref-genome, mountPath: /mnt/ref/genome, readOnly: true}
@@ -69,7 +69,7 @@ spec:
           # no --fusion-list: bpview draws every event, so every count is countable in the BAM (contract §4)
           bpview --sample-id "${ID}" --bam "${BAM}" --fasta "${GENOME}" --gtf /mnt/ref/annotation.gtf.gz \
             --arriba-tsv "${P}/fusion-events/${ID}_arriba.rescued.tsv" --starfusion-tsv "${SF}" \
-            --max-events 1500 --max-context 40 --out-prefix "${P}/bpview/${ID}_bpview"
+            --max-events 1500 --max-context 40 --threads 8 --max-memory 24 --out-prefix "${P}/bpview/${ID}_bpview"
           T2=$(date +%s)
           fusion-events build --sample-id "${ID}" \
             --arriba-tsv "${P}/fusion-events/${ID}_arriba.rescued.tsv" --starfusion-tsv "${SF}" \
